@@ -1,6 +1,7 @@
 # Local builds, caches and test output
 /tmp/
 .wrangler/
+.vercel/
 output/local-epic/
 node_modules/
 dist/
