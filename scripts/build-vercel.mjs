@@ -3,7 +3,7 @@
 // Never bundles private Epic MetaHuman or Content Library assets.
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { copyFileSync, createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs'
+import { copyFileSync, createWriteStream, existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import os from 'node:os'
 import { dirname, resolve } from 'node:path'
 import { Readable } from 'node:stream'
@@ -14,6 +14,7 @@ import { build } from 'vite'
 
 const OUT_DIR = 'output/vercel'
 const MHR_TARGET = resolve(OUT_DIR, 'body/momentum.fmr')
+const DEFAULT_MHR_URL = 'https://github.com/gabrieljason938-wq/Humanoit/releases/download/mhr-v1.2.2/momentum.fmr'
 const EXPECTED_BYTES = 42592437
 const EXPECTED_SHA256 = 'b584baefddb3e20e293329398f0d48749d9733900e2080cacdb0b72e6a4e5336'
 
@@ -80,66 +81,67 @@ function verifyMhr(path) {
   }
 }
 
-async function stageMomentumArchive() {
-  mkdirSync(dirname(MHR_TARGET), { recursive: true })
-  const url = process.env.MOMENTUM_FMR_URL?.trim()
+async function resolveMomentumArchive() {
   const localPath = [process.env.HUMANOIT_MOMENTUM_FMR?.trim(), 'public/body/momentum.fmr'].find(
     p => p && existsSync(p)
   )
-
   if (localPath) {
-    console.log(`Staging verified MHR archive from ${localPath}…`)
+    console.log(`Verifying local MHR archive ${localPath}…`)
     verifyMhr(localPath)
-    copyFileSync(localPath, MHR_TARGET)
-    verifyMhr(MHR_TARGET)
-    return
+    return { path: localPath, cleanup: null }
   }
 
-  if (url) {
-    const parsed = new URL(url)
-    if (parsed.protocol !== 'https:') {
-      throw new Error('MOMENTUM_FMR_URL must use https://.')
-    }
-    console.log(`Downloading MHR v1.2.2 archive from ${parsed.origin}${parsed.pathname}…`)
-    const res = await fetch(parsed, { redirect: 'follow', signal: AbortSignal.timeout(120000) })
-    if (!res.ok || !res.body) {
-      throw new Error(`Failed to download momentum.fmr (HTTP ${res.status}).`)
-    }
-    const tmp = MHR_TARGET + '.part'
-    try {
-      await pipeline(Readable.fromWeb(res.body), createWriteStream(tmp))
-      verifyMhr(tmp)
-      renameSync(tmp, MHR_TARGET)
-    } catch (err) {
-      rmSync(tmp, { force: true })
-      throw err
-    }
-    return
+  const url = process.env.MOMENTUM_FMR_URL?.trim() || DEFAULT_MHR_URL
+  const parsed = new URL(url)
+  if (parsed.protocol !== 'https:') {
+    throw new Error('MOMENTUM_FMR_URL must use https://.')
   }
-
-  throw new Error(
-    'Missing momentum.fmr. Set MOMENTUM_FMR_URL to an HTTPS URL hosting the Apache 2.0 MHR v1.2.2 momentum.fmr archive (or set HUMANOIT_MOMENTUM_FMR for a local verification build).'
-  )
+  console.log(`Downloading MHR v1.2.2 archive from ${parsed.origin}${parsed.pathname}…`)
+  const res = await fetch(parsed, { redirect: 'follow', signal: AbortSignal.timeout(120000) })
+  if (!res.ok || !res.body) {
+    throw new Error(
+      `Failed to download momentum.fmr from ${parsed.href} (HTTP ${res.status}). ` +
+        `Publish the Apache 2.0 momentum.fmr (42,592,437 bytes) at GitHub Release tag mhr-v1.2.2 ` +
+        `or set MOMENTUM_FMR_URL in Vercel Project Settings -> Environment Variables.`
+    )
+  }
+  const tmp = resolve(os.tmpdir(), `humanoit-mhr-${process.pid}.fmr.part`)
+  try {
+    await pipeline(Readable.fromWeb(res.body), createWriteStream(tmp))
+    verifyMhr(tmp)
+    return { path: tmp, cleanup: tmp }
+  } catch (err) {
+    rmSync(tmp, { force: true })
+    throw err
+  }
 }
 
 process.env.HUMANOIT_DEFAULT_ENGINE = 'momentum'
 process.env.HUMANOIT_EDITOR_ORIGIN = ''
 
-await build({
-  mode: 'web',
-  build: {
-    outDir: OUT_DIR,
-    emptyOutDir: true,
-    copyPublicDir: false,
-    reportCompressedSize: false,
-    sourcemap: false,
-    rollupOptions: {
-      maxParallelFileOps: 4,
+// Validate/download the MHR archive BEFORE Vite runs so missing releases fail in seconds instead of after bundling.
+const mhr = await resolveMomentumArchive()
+try {
+  await build({
+    mode: 'web',
+    build: {
+      outDir: OUT_DIR,
+      emptyOutDir: true,
+      copyPublicDir: false,
+      reportCompressedSize: false,
+      sourcemap: false,
+      rollupOptions: {
+        maxParallelFileOps: 4,
+      },
     },
-  },
-})
+  })
 
-await stageMomentumArchive()
+  mkdirSync(dirname(MHR_TARGET), { recursive: true })
+  copyFileSync(mhr.path, MHR_TARGET)
+  verifyMhr(MHR_TARGET)
+} finally {
+  if (mhr.cleanup) rmSync(mhr.cleanup, { force: true })
+}
 
 for (const notice of ['body/LICENSE.txt', 'body/NOTICE.txt', 'licenses/index.html', 'hair-solver/LICENSE', 'hair-solver/NOTICE.txt']) {
   if (!existsSync(resolve(OUT_DIR, notice))) {
